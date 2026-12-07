@@ -1,0 +1,15 @@
+[package]
+name = "zgy-protocol"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Shared MCP 2025-11-25 tool schemas, validation rules, and wire protocol types for Zerogravity."
+
+[dependencies]
+base64.workspace = true
+getrandom.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true

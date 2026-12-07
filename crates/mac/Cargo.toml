@@ -1,0 +1,28 @@
+[package]
+name = "zgy"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Native macOS CLI and inline TUI client for Zerogravity with worktree-isolated Swarm execution."
+
+[lib]
+name = "zgy_mac"
+path = "src/lib.rs"
+
+[[bin]]
+name = "zgy"
+path = "src/main.rs"
+
+[dependencies]
+crossterm.workspace = true
+libc.workspace = true
+regex.workspace = true
+reqwest.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+similar.workspace = true
+unicode-width.workspace = true
+url.workspace = true
+zgy-protocol = { path = "../protocol" }

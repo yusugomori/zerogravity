@@ -1,0 +1,17 @@
+*
+!Dockerfile
+!Cargo.toml
+!Cargo.lock
+!crates/
+!crates/protocol/
+!crates/protocol/Cargo.toml
+!crates/protocol/src/
+!crates/protocol/src/**
+!crates/relay/
+!crates/relay/Cargo.toml
+!crates/relay/src/
+!crates/relay/src/**
+!crates/mac/
+!crates/mac/Cargo.toml
+!cloudbuild.yaml
+!.dockerignore

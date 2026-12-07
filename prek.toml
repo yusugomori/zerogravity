@@ -1,0 +1,124 @@
+minimum_prek_version = "0.6.0"
+default_install_hook_types = ["pre-commit", "pre-push"]
+default_stages = ["pre-commit"]
+
+[[repos]]
+repo = "builtin"
+
+[[repos.hooks]]
+id = "trailing-whitespace"
+name = "check trailing whitespace"
+args = ["--check", "--markdown-linebreak-ext=md"]
+stages = ["pre-commit"]
+priority = 0
+
+[[repos.hooks]]
+id = "mixed-line-ending"
+name = "check mixed line endings"
+args = ["--fix=no"]
+stages = ["pre-commit"]
+priority = 0
+
+[[repos.hooks]]
+id = "check-toml"
+name = "check toml syntax"
+stages = ["pre-commit"]
+priority = 0
+
+[[repos.hooks]]
+id = "check-yaml"
+name = "check yaml syntax"
+stages = ["pre-commit"]
+priority = 0
+
+[[repos.hooks]]
+id = "check-json"
+name = "check json syntax"
+stages = ["pre-commit"]
+priority = 0
+
+[[repos.hooks]]
+id = "check-merge-conflict"
+name = "check merge conflict markers"
+stages = ["pre-commit"]
+priority = 0
+
+[[repos.hooks]]
+id = "detect-private-key"
+name = "detect private keys"
+stages = ["pre-commit"]
+priority = 0
+
+[[repos.hooks]]
+id = "check-case-conflict"
+name = "check case-insensitive path conflicts"
+stages = ["pre-commit"]
+priority = 0
+
+[[repos.hooks]]
+id = "check-symlinks"
+name = "check broken symlinks"
+stages = ["pre-commit"]
+priority = 0
+
+[[repos.hooks]]
+id = "destroyed-symlinks"
+name = "check destroyed symlinks"
+stages = ["pre-commit"]
+priority = 0
+
+[[repos.hooks]]
+id = "check-executables-have-shebangs"
+name = "check executables have shebangs"
+stages = ["pre-commit"]
+priority = 0
+
+[[repos.hooks]]
+id = "check-shebang-scripts-are-executable"
+name = "check shebang scripts are executable"
+stages = ["pre-commit"]
+priority = 0
+
+[[repos.hooks]]
+id = "check-added-large-files"
+name = "check added large files"
+args = ["--maxkb=500"]
+stages = ["pre-commit"]
+priority = 0
+
+[[repos]]
+repo = "local"
+
+[[repos.hooks]]
+id = "cargo-fmt"
+name = "cargo fmt check"
+language = "system"
+entry = "cargo fmt --all -- --check"
+files = '(\.rs$|(^|/)(Cargo\.toml|\.?rustfmt\.toml)$)'
+pass_filenames = false
+always_run = false
+stages = ["pre-commit"]
+priority = 0
+
+[[repos.hooks]]
+id = "cargo-clippy"
+name = "cargo clippy workspace"
+language = "system"
+entry = "cargo clippy --workspace --all-targets --locked -- -D warnings"
+files = '(\.(rs|sh)$|(^|/)(Cargo\.(toml|lock)|rust-toolchain(\.toml)?|\.cargo/config(\.toml)?|[Jj]ustfile)$|^scripts/)'
+pass_filenames = false
+always_run = false
+fail_fast = true
+stages = ["pre-push"]
+priority = 10
+
+[[repos.hooks]]
+id = "cargo-test"
+name = "cargo test workspace"
+language = "system"
+entry = "cargo test --workspace --locked"
+files = '(\.(rs|sh)$|(^|/)(Cargo\.(toml|lock)|rust-toolchain(\.toml)?|\.cargo/config(\.toml)?|[Jj]ustfile)$|^scripts/)'
+pass_filenames = false
+always_run = false
+stages = ["pre-push"]
+priority = 20
