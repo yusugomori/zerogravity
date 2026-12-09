@@ -10,7 +10,7 @@ use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const RESET: &str = "\x1b[0m";
 pub const BOLD: &str = "\x1b[1m";
@@ -402,6 +402,12 @@ enum UiCommand {
     Shutdown,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UiLoopControl {
+    Continue,
+    Exit,
+}
+
 enum WorkerMsg {
     Notices(Vec<TuiNotice>),
     Pending(Option<PendingPrompt>),
@@ -409,6 +415,65 @@ enum WorkerMsg {
     DecideStale(String),
     QuitSession(Option<ActivityEvent>),
     Fatal(String),
+}
+
+fn handle_ui_command(host: &mut Host, cmd: UiCommand, msg_tx: &Sender<WorkerMsg>) -> UiLoopControl {
+    match cmd {
+        UiCommand::Decide { id, input } => match input {
+            DecisionInput::Quit => {
+                match host.respond_pending(&id, false, None) {
+                    Ok(mut rep) => {
+                        rep.event.sublines = vec!["Denied on Mac. Ending session.".into()];
+                        let _ = msg_tx.send(WorkerMsg::QuitSession(Some(rep.event)));
+                    }
+                    Err(e) if e.status == 400 => {
+                        let _ = msg_tx.send(WorkerMsg::QuitSession(None));
+                    }
+                    Err(e) => {
+                        let _ = msg_tx.send(WorkerMsg::Fatal(e.to_string()));
+                    }
+                }
+                UiLoopControl::Exit
+            }
+            DecisionInput::Approve(text) => {
+                match host.respond_pending(&id, true, text.as_deref()) {
+                    Ok(rep) => {
+                        if !rep.view.notices.is_empty() {
+                            let _ = msg_tx.send(WorkerMsg::Notices(rep.view.notices));
+                        }
+                        let _ = msg_tx.send(WorkerMsg::FinishedEvent(rep.event));
+                        UiLoopControl::Continue
+                    }
+                    Err(e) if e.status == 400 => {
+                        let _ = msg_tx.send(WorkerMsg::DecideStale(e.message));
+                        UiLoopControl::Continue
+                    }
+                    Err(e) => {
+                        let _ = msg_tx.send(WorkerMsg::Fatal(e.to_string()));
+                        UiLoopControl::Exit
+                    }
+                }
+            }
+            DecisionInput::Deny(text) => match host.respond_pending(&id, false, text.as_deref()) {
+                Ok(rep) => {
+                    if !rep.view.notices.is_empty() {
+                        let _ = msg_tx.send(WorkerMsg::Notices(rep.view.notices));
+                    }
+                    let _ = msg_tx.send(WorkerMsg::FinishedEvent(rep.event));
+                    UiLoopControl::Continue
+                }
+                Err(e) if e.status == 400 => {
+                    let _ = msg_tx.send(WorkerMsg::DecideStale(e.message));
+                    UiLoopControl::Continue
+                }
+                Err(e) => {
+                    let _ = msg_tx.send(WorkerMsg::Fatal(e.to_string()));
+                    UiLoopControl::Exit
+                }
+            },
+        },
+        UiCommand::Shutdown => UiLoopControl::Exit,
+    }
 }
 
 struct RawModeGuard;
@@ -447,6 +512,7 @@ struct UiSession {
     displayed_id: Option<String>,
     deciding_id: Option<String>,
     active_pending: Option<PendingPrompt>,
+    enter_debounce_at: Option<Instant>,
     mode: PromptMode,
     color: bool,
 }
@@ -461,6 +527,7 @@ impl UiSession {
             displayed_id: None,
             deciding_id: None,
             active_pending: None,
+            enter_debounce_at: None,
             mode,
             color,
         }
@@ -519,60 +586,21 @@ pub fn serve_interactive(mut host: Host, color: bool) -> (Host, Result<(), Strin
     let worker = thread::spawn(move || -> Host {
         loop {
             while let Ok(cmd) = cmd_rx.try_recv() {
-                match cmd {
-                    UiCommand::Decide { id, input } => match input {
-                        DecisionInput::Quit => {
-                            match host.respond_pending(&id, false, None) {
-                                Ok(mut rep) => {
-                                    rep.event.sublines =
-                                        vec!["Denied on Mac. Ending session.".into()];
-                                    let _ = msg_tx.send(WorkerMsg::QuitSession(Some(rep.event)));
-                                }
-                                Err(e) if e.status == 400 => {
-                                    let _ = msg_tx.send(WorkerMsg::QuitSession(None));
-                                }
-                                Err(e) => {
-                                    let _ = msg_tx.send(WorkerMsg::Fatal(e.to_string()));
-                                }
-                            }
+                if handle_ui_command(&mut host, cmd, &msg_tx) == UiLoopControl::Exit {
+                    return host;
+                }
+            }
+
+            if host.has_pending() {
+                match cmd_rx.recv_timeout(Duration::from_secs(3)) {
+                    Ok(cmd) => {
+                        if handle_ui_command(&mut host, cmd, &msg_tx) == UiLoopControl::Exit {
                             return host;
                         }
-                        DecisionInput::Approve(text) => {
-                            match host.respond_pending(&id, true, text.as_deref()) {
-                                Ok(rep) => {
-                                    if !rep.view.notices.is_empty() {
-                                        let _ = msg_tx.send(WorkerMsg::Notices(rep.view.notices));
-                                    }
-                                    let _ = msg_tx.send(WorkerMsg::FinishedEvent(rep.event));
-                                }
-                                Err(e) if e.status == 400 => {
-                                    let _ = msg_tx.send(WorkerMsg::DecideStale(e.message));
-                                }
-                                Err(e) => {
-                                    let _ = msg_tx.send(WorkerMsg::Fatal(e.to_string()));
-                                    return host;
-                                }
-                            }
-                        }
-                        DecisionInput::Deny(text) => {
-                            match host.respond_pending(&id, false, text.as_deref()) {
-                                Ok(rep) => {
-                                    if !rep.view.notices.is_empty() {
-                                        let _ = msg_tx.send(WorkerMsg::Notices(rep.view.notices));
-                                    }
-                                    let _ = msg_tx.send(WorkerMsg::FinishedEvent(rep.event));
-                                }
-                                Err(e) if e.status == 400 => {
-                                    let _ = msg_tx.send(WorkerMsg::DecideStale(e.message));
-                                }
-                                Err(e) => {
-                                    let _ = msg_tx.send(WorkerMsg::Fatal(e.to_string()));
-                                    return host;
-                                }
-                            }
-                        }
-                    },
-                    UiCommand::Shutdown => return host,
+                        continue;
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => return host,
                 }
             }
 
@@ -617,22 +645,31 @@ pub fn serve_interactive(mut host: Host, color: bool) -> (Host, Result<(), Strin
                         }
                         ui.deciding_id = None;
                         if ui.displayed_id.as_deref() != Some(p.id.as_str()) {
+                            let had_nonempty_input = !ui.buf.is_empty();
                             if ui.active_pending.is_none() && ui.saved_idle.is_none() {
                                 ui.saved_idle = Some((std::mem::take(&mut ui.buf), ui.cursor_idx));
                             } else {
                                 ui.buf.clear();
                             }
+                            ui.enter_debounce_at = if had_nonempty_input {
+                                Some(Instant::now())
+                            } else {
+                                None
+                            };
                             ui.cursor_idx = 0;
                             ui.show_shortcuts = false;
                             ui.displayed_id = Some(p.id.clone());
                             let box_txt = format_pending_box(&p, color);
                             let _ = write_scrollback_block(&mut stdout, &mut composer, &box_txt);
+                            let _ = write!(stdout, "\x07");
+                            let _ = stdout.flush();
                             dirty = true;
                         }
                         ui.active_pending = Some(p);
                     }
                     None => {
                         ui.deciding_id = None;
+                        ui.enter_debounce_at = None;
                         if ui.displayed_id.take().is_some() && ui.active_pending.take().is_some() {
                             ui.restore_idle();
                             let expired_line =
@@ -647,6 +684,7 @@ pub fn serve_interactive(mut host: Host, color: bool) -> (Host, Result<(), Strin
                     ui.displayed_id = None;
                     ui.deciding_id = None;
                     ui.active_pending = None;
+                    ui.enter_debounce_at = None;
                     ui.restore_idle();
                     let rendered = format_event(&ev, color);
                     let _ = write_scrollback_block(&mut stdout, &mut composer, &rendered);
@@ -656,6 +694,7 @@ pub fn serve_interactive(mut host: Host, color: bool) -> (Host, Result<(), Strin
                     ui.displayed_id = None;
                     ui.deciding_id = None;
                     ui.active_pending = None;
+                    ui.enter_debounce_at = None;
                     ui.restore_idle();
                     let line = format!(
                         "{} {}",
@@ -737,61 +776,68 @@ pub fn serve_interactive(mut host: Host, color: bool) -> (Host, Result<(), Strin
                             KeyCode::Home => ui.cursor_idx = 0,
                             KeyCode::End => ui.cursor_idx = ui.buf.len(),
                             KeyCode::Enter => {
-                                let submitted: String = ui.buf.drain(..).collect();
-                                ui.cursor_idx = 0;
-                                ui.show_shortcuts = false;
-                                if let Some(pend) = ui.active_pending.take() {
-                                    let is_ask = pend.job_name == "ask_mac";
-                                    if !is_ask && submitted.trim().is_empty() {
-                                        ui.active_pending = Some(pend);
+                                if ui
+                                    .enter_debounce_at
+                                    .is_none_or(|t| t.elapsed() >= Duration::from_millis(300))
+                                {
+                                    ui.enter_debounce_at = None;
+                                    let submitted: String = ui.buf.drain(..).collect();
+                                    ui.cursor_idx = 0;
+                                    ui.show_shortcuts = false;
+                                    if let Some(pend) = ui.active_pending.take() {
+                                        let is_ask = pend.job_name == "ask_mac";
+                                        if !is_ask && submitted.trim().is_empty() {
+                                            ui.active_pending = Some(pend);
+                                        } else {
+                                            let parsed = parse_decision_input(&submitted, is_ask);
+                                            ui.deciding_id = Some(pend.id.clone());
+                                            let _ = cmd_tx.send(UiCommand::Decide {
+                                                id: pend.id,
+                                                input: parsed,
+                                            });
+                                        }
                                     } else {
-                                        let parsed = parse_decision_input(&submitted, is_ask);
-                                        ui.deciding_id = Some(pend.id.clone());
-                                        let _ = cmd_tx.send(UiCommand::Decide {
-                                            id: pend.id,
-                                            input: parsed,
-                                        });
-                                    }
-                                } else {
-                                    let trimmed = submitted.trim();
-                                    if matches!(trimmed, "/drop" | "/clear") {
-                                        let cleared = {
-                                            let mut q = shared_queue.lock().expect("queue lock");
-                                            let n = q.len();
-                                            q.clear();
-                                            n
-                                        };
-                                        let noun = if cleared == 1 { "note" } else { "notes" };
-                                        let msg = format!(
-                                            "{} {}",
-                                            paint("○", DIM, color),
-                                            paint(
-                                                &format!("Cleared {cleared} queued {noun}"),
-                                                DIM,
-                                                color
-                                            )
-                                        );
-                                        let _ = write_scrollback_block(
-                                            &mut stdout,
-                                            &mut composer,
-                                            &msg,
-                                        );
-                                    } else if !trimmed.is_empty() {
-                                        shared_queue
-                                            .lock()
-                                            .expect("queue lock")
-                                            .push(trimmed.to_owned());
-                                        let echoed = format!(
-                                            "{} {} {}",
-                                            paint("❯", GREEN, color),
-                                            paint(&literal(trimmed), BOLD, color),
-                                            paint("(queued for next tool call)", DIM, color)
-                                        );
-                                        let _ = write_scrollback_block(
-                                            &mut stdout,
-                                            &mut composer,
-                                            &echoed,
-                                        );
+                                        let trimmed = submitted.trim();
+                                        if matches!(trimmed, "/drop" | "/clear") {
+                                            let cleared = {
+                                                let mut q =
+                                                    shared_queue.lock().expect("queue lock");
+                                                let n = q.len();
+                                                q.clear();
+                                                n
+                                            };
+                                            let noun = if cleared == 1 { "note" } else { "notes" };
+                                            let msg = format!(
+                                                "{} {}",
+                                                paint("○", DIM, color),
+                                                paint(
+                                                    &format!("Cleared {cleared} queued {noun}"),
+                                                    DIM,
+                                                    color
+                                                )
+                                            );
+                                            let _ = write_scrollback_block(
+                                                &mut stdout,
+                                                &mut composer,
+                                                &msg,
+                                            );
+                                        } else if !trimmed.is_empty() {
+                                            shared_queue
+                                                .lock()
+                                                .expect("queue lock")
+                                                .push(trimmed.to_owned());
+                                            let echoed = format!(
+                                                "{} {} {}",
+                                                paint("❯", GREEN, color),
+                                                paint(&literal(trimmed), BOLD, color),
+                                                paint("(queued for next tool call)", DIM, color)
+                                            );
+                                            let _ = write_scrollback_block(
+                                                &mut stdout,
+                                                &mut composer,
+                                                &echoed,
+                                            );
+                                        }
                                     }
                                 }
                             }

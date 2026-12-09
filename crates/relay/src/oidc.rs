@@ -574,7 +574,7 @@ pub(crate) fn exchange_oauth_grant(
                 "sub": account_sub,
                 "family": family,
                 "aud": expected_res,
-                "expires": now + 600.0,
+                "expires": now + 3600.0,
             }),
         );
         tx.put(
@@ -598,7 +598,7 @@ pub(crate) fn exchange_oauth_grant(
             "refresh_token": refresh,
             "token_type": "Bearer",
             "scope": "workspace",
-            "expires_in": 600,
+            "expires_in": 3600,
         })));
     }
 
@@ -648,13 +648,13 @@ pub(crate) fn exchange_oauth_grant(
                 "sub": account_sub,
                 "family": family,
                 "aud": expected_res,
-                "expires": now + 600.0,
+                "expires": now + 3600.0,
             }),
         );
         return Ok(Some(json!({
             "access_token": access,
             "refresh_token": raw_refresh,
-            "expires_in": 600,
+            "expires_in": 3600,
             "scope": "workspace",
             "token_type": "Bearer",
         })));

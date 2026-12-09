@@ -1,13 +1,13 @@
 use serde_json::{json, Value};
 use std::collections::VecDeque;
-use std::ffi::CString;
+use std::ffi::{CString, OsString};
 use std::fs;
 use std::io::Cursor;
 use std::os::fd::{AsFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use zgy_mac::bridge::{
     describe_operation, is_valid_https_origin, public_fs_error, resolve_origin, DeviceError, Host,
     HttpTransport, PendingPrompt, Transport, TuiNotice,
@@ -20,9 +20,10 @@ use zgy_mac::tui::{
 use zgy_mac::workspace::{
     self, acquire_exclusive_lock, is_allowed_workspace_dir, FsError, DIR_FLAGS,
 };
-use zgy_protocol::{digest_str, APP_BIN, ENV_ORIGIN, TEXT_LIMIT};
+use zgy_protocol::{digest_str, APP_BIN, COMMAND_TIMEOUT_DEFAULT, ENV_ORIGIN, TEXT_LIMIT};
 
 const TEST_ORIGIN: &str = "https://relay.example";
+static ENV_LOCK: Mutex<()> = Mutex::new(());
 
 struct TempDir {
     path: PathBuf,
@@ -53,6 +54,29 @@ impl TempDir {
 impl Drop for TempDir {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+struct EnvVarGuard {
+    key: &'static str,
+    prev: Option<OsString>,
+}
+
+impl EnvVarGuard {
+    fn new(key: &'static str) -> Self {
+        Self {
+            key,
+            prev: std::env::var_os(key),
+        }
+    }
+}
+
+impl Drop for EnvVarGuard {
+    fn drop(&mut self) {
+        match &self.prev {
+            Some(val) => std::env::set_var(self.key, val),
+            None => std::env::remove_var(self.key),
+        }
     }
 }
 
@@ -433,6 +457,7 @@ fn create_nested_file_permissions_and_clean_diff() {
 
 #[test]
 fn host_command_env_whitelist_exit_codes_and_timeout_cleanup() {
+    let _env_lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let tmp = TempDir::new("gm-cmd");
     let app = tmp.path.join("app");
     let work = tmp.path.join("project");
@@ -440,20 +465,22 @@ fn host_command_env_whitelist_exit_codes_and_timeout_cleanup() {
     fs::create_dir_all(&work).unwrap();
     workspace::choose(&app, &work).unwrap();
 
-    std::env::set_var("GITHUB_TOKEN", "top-secret-value-for-test");
-    let (summary, plan) = files::review_job(
-        &app,
-        "propose_command",
-        &json!({
-            "command": "printf '%s\\n%s\\n%s\\n' \"${GITHUB_TOKEN:-ABSENT}\" \"$GIT_TERMINAL_PROMPT\" \"$(pwd -P)\"",
-            "timeout_seconds": 10,
-        }),
-        None,
-    )
-    .unwrap();
-    assert!(summary.contains("Host command (unisolated, runs with your user permissions)"));
-    let out = files::apply_review(&app, &plan).unwrap();
-    std::env::remove_var("GITHUB_TOKEN");
+    let out = {
+        let _gh_guard = EnvVarGuard::new("GITHUB_TOKEN");
+        std::env::set_var("GITHUB_TOKEN", "top-secret-value-for-test");
+        let (summary, plan) = files::review_job(
+            &app,
+            "propose_command",
+            &json!({
+                "command": "printf '%s\\n%s\\n%s\\n' \"${GITHUB_TOKEN:-ABSENT}\" \"$GIT_TERMINAL_PROMPT\" \"$(pwd -P)\"",
+                "timeout_seconds": 10,
+            }),
+            None,
+        )
+        .unwrap();
+        assert!(summary.contains("Host command (unisolated, runs with your user permissions)"));
+        files::apply_review(&app, &plan).unwrap()
+    };
 
     assert!(out.starts_with("Exit code 0\n"), "out={out}");
     assert!(
@@ -885,6 +912,7 @@ fn bridge_journal_recovery_lease_expiry_and_line_mode_tui_conversation() {
 
 #[test]
 fn workspace_choose_dotfiles_sensitive_patterns_and_custom_https_origins() {
+    let _env_lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let tmp = TempDir::new("gm-choose-origin");
     let app = tmp.path.join("app");
     let nvim = tmp.path.join(".config/nvim");
@@ -901,16 +929,18 @@ fn workspace_choose_dotfiles_sensitive_patterns_and_custom_https_origins() {
     assert!(workspace::choose(&app, &tmp.path.join("repo/.git")).is_err());
     assert!(workspace::choose(&app, &git_hooks).is_err());
 
-    std::env::set_var("SSH_AUTH_SOCK", "/tmp/zgy-ssh.sock");
-    let (_, ssh_plan) = files::review_job(
-        &app,
-        "propose_command",
-        &json!({"command": "printf \'%s\' \"$SSH_AUTH_SOCK\""}),
-        None,
-    )
-    .unwrap();
-    let ssh_out = files::apply_review(&app, &ssh_plan).unwrap();
-    std::env::remove_var("SSH_AUTH_SOCK");
+    let ssh_out = {
+        let _ssh_sock_guard = EnvVarGuard::new("SSH_AUTH_SOCK");
+        std::env::set_var("SSH_AUTH_SOCK", "/tmp/zgy-ssh.sock");
+        let (_, ssh_plan) = files::review_job(
+            &app,
+            "propose_command",
+            &json!({"command": "printf \'%s\' \"$SSH_AUTH_SOCK\""}),
+            None,
+        )
+        .unwrap();
+        files::apply_review(&app, &ssh_plan).unwrap()
+    };
     assert!(ssh_out.contains("/tmp/zgy-ssh.sock"), "ssh_out={ssh_out}");
 
     let fh = Path::new("/Users/t");
@@ -1191,5 +1221,257 @@ fn auto_mode_unrestricted_paths_listing_and_agy_sensitive_escalation() {
     assert_eq!(
         fs::read_to_string(proj.join(".npmrc")).unwrap(),
         "_authToken=npm-secret-token\n"
+    );
+}
+
+#[test]
+fn runner_background_pipe_drain_tty_detachment_and_noninteractive_env() {
+    let _env_lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = TempDir::new("gm-runner-detach");
+    let app = tmp.path.join("app");
+    let work = tmp.path.join("project");
+    fs::create_dir_all(&app).unwrap();
+    fs::create_dir_all(&work).unwrap();
+    workspace::choose(&app, &work).unwrap();
+
+    let bg_cmd = "sleep 60 & printf '%s\\n' \"$!\" > bg.pid; printf 'done\\n'";
+    let (_, bg_plan) = files::review_job(
+        &app,
+        "propose_command",
+        &json!({"command": bg_cmd, "timeout_seconds": 10}),
+        None,
+    )
+    .unwrap();
+    let t_bg = Instant::now();
+    let bg_outcome = files::apply_review_outcome(&app, &bg_plan).unwrap();
+    let bg_elapsed = t_bg.elapsed();
+    assert!(
+        bg_elapsed < Duration::from_secs(2),
+        "bg command took {bg_elapsed:?}"
+    );
+    assert_eq!(
+        bg_outcome,
+        ApplyOutcome::Execution {
+            exit_code: 0,
+            output: "Exit code 0\ndone\n".into(),
+        }
+    );
+    let bg_pid_raw = fs::read_to_string(work.join("bg.pid")).unwrap();
+    let bg_pid: libc::pid_t = bg_pid_raw.trim().parse().unwrap();
+    let mut bg_gone = false;
+    for _ in 0..25 {
+        if unsafe { libc::kill(bg_pid, 0) } != 0 {
+            bg_gone = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(bg_gone, "background grandchild {bg_pid} still alive");
+
+    let (_, tty_plan) = files::review_job(
+        &app,
+        "propose_command",
+        &json!({"command": "sh -c 'cat < /dev/tty'", "timeout_seconds": 5}),
+        None,
+    )
+    .unwrap();
+    let t_tty = Instant::now();
+    let tty_outcome = files::apply_review_outcome(&app, &tty_plan).unwrap();
+    let tty_elapsed = t_tty.elapsed();
+    assert!(
+        tty_elapsed < Duration::from_secs(2),
+        "tty command froze for {tty_elapsed:?}"
+    );
+    match tty_outcome {
+        ApplyOutcome::Execution { exit_code, output } => {
+            assert_ne!(exit_code, 0, "expected non-zero exit code, out={output}");
+            assert!(output.starts_with(&format!("Exit code {exit_code}\n")));
+        }
+        other => panic!("unexpected outcome: {other:?}"),
+    }
+
+    let _ssh_guard = EnvVarGuard::new("GIT_SSH_COMMAND");
+    let _gpg_guard = EnvVarGuard::new("GNUPGHOME");
+    std::env::remove_var("GIT_SSH_COMMAND");
+    std::env::set_var("GNUPGHOME", "/tmp/zgy-test-gnupg");
+
+    let (def_summary, def_plan) = files::review_job(
+        &app,
+        "propose_command",
+        &json!({
+            "command": "printf 'GE=%s\\nGSE=%s\\nED=%s\\nVIS=%s\\nGP=%s\\nPG=%s\\nGCM=%s\\nASK=%s\\nASKR=%s\\nSSH=%s\\nGPG=%s\\n' \"$GIT_EDITOR\" \"$GIT_SEQUENCE_EDITOR\" \"$EDITOR\" \"$VISUAL\" \"$GIT_PAGER\" \"$PAGER\" \"$GCM_INTERACTIVE\" \"$SSH_ASKPASS\" \"$SSH_ASKPASS_REQUIRE\" \"$GIT_SSH_COMMAND\" \"$GNUPGHOME\""
+        }),
+        None,
+    )
+    .unwrap();
+    assert!(def_summary.contains(&format!("Timeout {COMMAND_TIMEOUT_DEFAULT}s")));
+    assert!(def_summary.contains(" -c "));
+    assert!(!def_summary.contains(" -lc "));
+    let def_out = files::apply_review(&app, &def_plan).unwrap();
+    for expected_line in [
+        "GE=false",
+        "GSE=false",
+        "ED=false",
+        "VIS=false",
+        "GP=cat",
+        "PG=cat",
+        "GCM=never",
+        "ASK=/usr/bin/false",
+        "ASKR=never",
+        "SSH=ssh -oBatchMode=yes",
+        "GPG=/tmp/zgy-test-gnupg",
+    ] {
+        assert!(
+            def_out.lines().any(|l| l == expected_line),
+            "missing {expected_line} in {def_out}"
+        );
+    }
+
+    std::env::set_var("GIT_SSH_COMMAND", "   ");
+    let (_, blank_ssh_plan) = files::review_job(
+        &app,
+        "propose_command",
+        &json!({"command": "printf '%s\\n' \"$GIT_SSH_COMMAND\"", "timeout_seconds": 5}),
+        None,
+    )
+    .unwrap();
+    let blank_ssh_out = files::apply_review(&app, &blank_ssh_plan).unwrap();
+    assert_eq!(blank_ssh_out, "Exit code 0\nssh -oBatchMode=yes\n");
+
+    std::env::set_var(
+        "GIT_SSH_COMMAND",
+        "ssh -i /tmp/custom_zgy_id -oIdentitiesOnly=yes",
+    );
+    let (_, custom_ssh_plan) = files::review_job(
+        &app,
+        "propose_command",
+        &json!({"command": "printf '%s\\n' \"$GIT_SSH_COMMAND\"", "timeout_seconds": 5}),
+        None,
+    )
+    .unwrap();
+    let custom_ssh_out = files::apply_review(&app, &custom_ssh_plan).unwrap();
+    assert_eq!(
+        custom_ssh_out,
+        "Exit code 0\nssh -i /tmp/custom_zgy_id -oIdentitiesOnly=yes\n"
+    );
+}
+
+#[test]
+fn host_poll_sends_wait_false_while_pending_and_handles_job_replacement() {
+    let tmp = TempDir::new("gm-pending-poll");
+    let app = tmp.path.join("app");
+    let proj = tmp.path.join("project");
+    fs::create_dir_all(&app).unwrap();
+    fs::create_dir_all(&proj).unwrap();
+    fs::write(proj.join("main.rs"), "fn main() {}\n").unwrap();
+    workspace::choose(&app, &proj).unwrap();
+
+    let poll_waits: Arc<Mutex<Vec<bool>>> = Arc::new(Mutex::new(Vec::new()));
+    let waits_c = Arc::clone(&poll_waits);
+    let begin_leases: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let leases_c = Arc::clone(&begin_leases);
+    let jobs: Arc<Mutex<VecDeque<Value>>> = Arc::new(Mutex::new(VecDeque::new()));
+    let jobs_c = Arc::clone(&jobs);
+
+    let tx = MockTransport::new(
+        &format!("device_{}", "e".repeat(40)),
+        move |_origin, ep, data, _tok| match ep {
+            "start" => Ok(json!({"workspace": data["workspace"]})),
+            "status" => Ok(json!({"workspace": null})),
+            "stop" => Ok(json!({"stopped": true})),
+            "poll" => {
+                let w = data["wait"].as_bool().expect("poll wait bool");
+                waits_c.lock().unwrap().push(w);
+                let next = jobs_c.lock().unwrap().pop_front().unwrap_or(Value::Null);
+                Ok(json!({"job": next}))
+            }
+            "begin" => {
+                let l = data["lease"].as_str().expect("begin lease").to_owned();
+                leases_c.lock().unwrap().push(l);
+                Ok(json!({"accepted": true}))
+            }
+            "finish" => Ok(json!({"accepted": true})),
+            other => panic!("unexpected {other}"),
+        },
+    );
+
+    let mut host = Host::new(app, Box::new(tx)).unwrap();
+    host.state.origin = Some(TEST_ORIGIN.into());
+    host.start_session("project", false, false, true).unwrap();
+    assert!(!host.has_pending());
+
+    let job1 = json!({
+        "operation_id": "op-pend-1",
+        "name": "propose_command",
+        "arguments": {"command": "echo one", "require_approval": true},
+        "status": "awaiting_approval",
+        "lease": "lease-1",
+        "deadline": 9999999999.0,
+    });
+    jobs.lock().unwrap().push_back(job1);
+    let v1 = host.poll().unwrap();
+    assert_eq!(v1.pending.as_ref().unwrap().id, "op-pend-1");
+    assert!(host.has_pending());
+    assert_eq!(*poll_waits.lock().unwrap(), vec![true]);
+
+    let job1_refreshed = json!({
+        "operation_id": "op-pend-1",
+        "name": "propose_command",
+        "arguments": {"command": "echo one", "require_approval": true},
+        "status": "awaiting_approval",
+        "lease": "lease-1-refreshed",
+        "deadline": 9999999999.0,
+    });
+    jobs.lock().unwrap().push_back(job1_refreshed);
+    let v2 = host.poll().unwrap();
+    assert_eq!(v2.pending.as_ref().unwrap().id, "op-pend-1");
+    assert!(host.has_pending());
+    assert_eq!(*poll_waits.lock().unwrap(), vec![true, false]);
+
+    let rep1 = host.respond_pending("op-pend-1", true, None).unwrap();
+    assert_eq!(rep1.event.status, "succeeded");
+    assert!(!host.has_pending());
+    assert_eq!(
+        *begin_leases.lock().unwrap(),
+        vec!["lease-1-refreshed".to_owned()]
+    );
+
+    let job2 = json!({
+        "operation_id": "op-pend-2",
+        "name": "propose_command",
+        "arguments": {"command": "echo two", "require_approval": true},
+        "status": "awaiting_approval",
+        "lease": "lease-2",
+        "deadline": 9999999999.0,
+    });
+    jobs.lock().unwrap().push_back(job2);
+    let v3 = host.poll().unwrap();
+    assert_eq!(v3.pending.as_ref().unwrap().id, "op-pend-2");
+    assert!(host.has_pending());
+    assert_eq!(*poll_waits.lock().unwrap(), vec![true, false, true]);
+
+    let job3 = json!({
+        "operation_id": "op-pend-3",
+        "name": "propose_command",
+        "arguments": {"command": "echo three", "require_approval": true},
+        "status": "awaiting_approval",
+        "lease": "lease-3",
+        "deadline": 9999999999.0,
+    });
+    jobs.lock().unwrap().push_back(job3);
+    let v4 = host.poll().unwrap();
+    assert_eq!(v4.pending.as_ref().unwrap().id, "op-pend-3");
+    assert!(host.has_pending());
+    assert_eq!(*poll_waits.lock().unwrap(), vec![true, false, true, false]);
+
+    host.respond_pending("op-pend-3", false, None).unwrap();
+    assert!(!host.has_pending());
+
+    let v5 = host.poll().unwrap();
+    assert!(v5.pending.is_none());
+    assert!(!host.has_pending());
+    assert_eq!(
+        *poll_waits.lock().unwrap(),
+        vec![true, false, true, false, true]
     );
 }

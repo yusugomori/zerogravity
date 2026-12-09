@@ -21,6 +21,7 @@ use zgy_protocol::{
 };
 
 pub const MAX_BODY_BYTES: usize = 6 * 1024 * 1024;
+pub const MCP_POLL_SAFETY_MARGIN: Duration = Duration::from_secs(2);
 
 #[derive(Clone)]
 pub struct RelayConfig {
@@ -822,10 +823,21 @@ async fn mcp_route(
             while matches!(
                 res.get("status").and_then(Value::as_str),
                 Some("pending" | "awaiting_approval" | "running")
-            ) && Instant::now() < end
+            ) && end.saturating_duration_since(Instant::now()) >= MCP_POLL_SAFETY_MARGIN
             {
-                let rem = end.saturating_duration_since(Instant::now());
-                tokio::time::sleep(rem.min(Duration::from_secs(1))).await;
+                let slack = end
+                    .saturating_duration_since(Instant::now())
+                    .saturating_sub(MCP_POLL_SAFETY_MARGIN);
+                let sleep_for = slack
+                    .saturating_sub(Duration::from_millis(50))
+                    .min(Duration::from_secs(1));
+                if sleep_for.is_zero() {
+                    break;
+                }
+                tokio::time::sleep(sleep_for).await;
+                if end.saturating_duration_since(Instant::now()) < MCP_POLL_SAFETY_MARGIN {
+                    break;
+                }
                 let poll_args = json!({
                     "workspace": tool_args["workspace"],
                     "operation_id": res["operation_id"],

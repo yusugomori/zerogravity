@@ -22,6 +22,13 @@ pub fn view(job: &Value) -> Value {
         "workspace": job.get("workspace").cloned().unwrap_or(Value::Null),
         "status": job.get("status").cloned().unwrap_or(Value::Null),
     });
+    if parse_status(job) == JobStatus::AwaitingApproval {
+        let message = match job.get("name").and_then(Value::as_str) {
+            Some("ask_mac" | "probe") => "Waiting for operator input in the Mac TUI.",
+            _ => "Waiting for [y/n/q] approval in the Mac TUI.",
+        };
+        out["message"] = json!(message);
+    }
     if let Some(res) = job.get("result") {
         out["result"] = res.clone();
     }
@@ -44,6 +51,18 @@ pub fn reconcile(tx: &mut Transaction<'_>, mut job: Value) -> Value {
         };
         if let Some(obj) = job.as_object_mut() {
             obj.insert("status".into(), json!(next.as_str()));
+            if next == JobStatus::Expired
+                && obj
+                    .get("result")
+                    .is_none_or(|v| v.is_null() || v.as_str().is_some_and(str::is_empty))
+            {
+                let reason = if status == JobStatus::AwaitingApproval {
+                    "Approval timed out after 300s in the Mac TUI."
+                } else {
+                    "Expired after 30m in queue before Mac execution."
+                };
+                obj.insert("result".into(), json!(reason));
+            }
             obj.remove("arguments");
         }
         if let Some(op) = job.get("operation_id").and_then(Value::as_str) {

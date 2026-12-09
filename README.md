@@ -130,8 +130,8 @@ Zerogravity enforces strict local and Relay boundaries across every session (see
 | :--- | :--- |
 | **Identity & HTTPS Transport** | Restricts sign-in to `<OWNER_EMAIL>` (pinned OIDC `sub` and OAuth callback URI); polls any clean `https://` `--origin` (including custom domains) with device secrets in macOS Keychain. |
 | **Unrestricted UTF-8 Files** | Lists (`800`/page, depth `16`), line-slices (up to `16 MiB`), and batch-reads (`1`–`256` files, `768 KiB`) any regular UTF-8 text file without NUL bytes; rejects symlinks (`O_NOFOLLOW`) and `.git/` internals. |
-| **Atomic Edits & Secret Prompts** | Verifies `base_sha256` before atomic `768 KiB` writes; hides `.env`, `.npmrc`, `.netrc`, SSH keys, and `*.pem`/`*.key` from `list_files` and forces Mac TUI `[y/n/q]` approval even in `Auto mode`. |
-| **Isolated Local Commands** | Runs `propose_command` (`60s` default, `1`–`600s` range, `768 KiB` output) with `stdin=/dev/null`, an allowlisted environment (`SSH_AUTH_SOCK` preserved, cloud tokens scrubbed), and process-group `SIGKILL`. |
+| **Atomic Edits & Secret Prompts** | Verifies `base_sha256` before atomic `768 KiB` writes; auto-approves user-requested operations in `Auto mode` (`require_approval=false`), while hiding `.env`, `.npmrc`, `.netrc`, SSH keys, and `*.pem`/`*.key` from `list_files` and forcing Mac TUI `[y/n/q]` approval on sensitive files and unrequested destructive, credential, or production changes. |
+| **Isolated Local Commands** | Runs `propose_command` (`300s` default, `1`–`600s` range, `768 KiB` output) with `stdin=/dev/null`, an allowlisted environment (`SSH_AUTH_SOCK` preserved, cloud tokens scrubbed), detached `setsid` session isolation, and process-group `SIGKILL`. |
 | **16-Worker Subagent Swarms** | Isolates up to `16` concurrent **Gemini Task** `worker` lanes in detached `git worktree` checkouts with independent per-worker FIFO Relay queues. |
 | **SQLite Journal & Sliding TTL** | Prevents duplicate replay via `operations.sqlite3`, isolates unverified crash jobs (`unknown`) to single operations without locking the session, slides the `8h` idle TTL, and expires Firestore payloads in `~1h` (`7d` audit). |
 
