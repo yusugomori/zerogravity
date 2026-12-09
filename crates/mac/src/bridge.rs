@@ -105,6 +105,10 @@ impl Host {
         })
     }
 
+    pub fn has_pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
     pub fn save_state(&self) -> Result<(), String> {
         let tmp = self
             .app_dir
@@ -390,13 +394,21 @@ impl Host {
         let Some(ws) = self.state.workspace.clone() else {
             return Ok(());
         };
-        let polled = self.api("poll", json!({"workspace": ws, "wait": !recover_only}))?;
+        let polled = self.api(
+            "poll",
+            json!({"workspace": ws, "wait": !recover_only && self.pending.is_none()}),
+        )?;
         let Some(job) = polled.get("job").filter(|v| !v.is_null()).cloned() else {
             self.pending = None;
             return Ok(());
         };
 
         let ident = job["operation_id"].as_str().unwrap_or_default().to_owned();
+        if self.pending.as_ref().is_some_and(|(j, _, _)| {
+            j.get("operation_id").and_then(Value::as_str) != Some(ident.as_str())
+        }) {
+            self.pending = None;
+        }
         let lease = job["lease"].as_str().unwrap_or_default().to_owned();
         let info = json!({
             "workspace": ws,
@@ -409,6 +421,7 @@ impl Host {
             .previous(&ident)
             .map_err(|e| DeviceError::new(500, e))?;
         if let Some(prev_outcome) = previous {
+            self.pending = None;
             self.finish_remote(&prev_outcome)?;
             return Ok(());
         }
@@ -422,6 +435,7 @@ impl Host {
             return Ok(());
         }
         if let Some(st) = stage {
+            self.pending = None;
             let mut out = info;
             out["status"] = json!(if st == "denied" { "denied" } else { "failed" });
             out["result"] = json!("Closed interrupted operation.");
@@ -431,12 +445,11 @@ impl Host {
         if recover_only {
             return Ok(());
         }
-        if self
-            .pending
-            .as_ref()
-            .is_some_and(|(j, _, _)| j.get("operation_id") == Some(&json!(ident)))
-        {
-            return Ok(());
+        if let Some((pending_job, _, _)) = self.pending.as_mut() {
+            if pending_job.get("operation_id").and_then(Value::as_str) == Some(ident.as_str()) {
+                *pending_job = job;
+                return Ok(());
+            }
         }
 
         if self.last_noted_op.as_deref() != Some(&ident) {

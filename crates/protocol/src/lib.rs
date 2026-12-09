@@ -23,7 +23,7 @@ pub const SERIALIZED_RESULT_LIMIT: usize = 900_000;
 pub const FINISH_RESULT_LIMIT: usize = 950_000;
 pub const COMMAND_OUTPUT_LIMIT: usize = 786_432;
 pub const COMMAND_MAX_CHARS: usize = 32_768;
-pub const COMMAND_TIMEOUT_DEFAULT: u64 = 60;
+pub const COMMAND_TIMEOUT_DEFAULT: u64 = 300;
 pub const COMMAND_TIMEOUT_MAX: u64 = 600;
 pub const MAX_WORKERS: usize = 16;
 pub const FILE_LIST_LIMIT: usize = 800;
@@ -42,13 +42,14 @@ pub const INSTRUCTIONS: &str = concat!(
     "When spawning parallel subagents for a swarm, assign each subagent a distinct worker identifier (e.g. worker=\"w1\", \"w2\") ",
     "so Relay queues concurrent worker lanes without conflict and the Mac isolates each worker in its own git worktree. ",
     "Include a concise note in the user's language on operational calls so the Mac TUI displays live progress. ",
-    "When current_workspace reports auto_approve=true, decide per call whether to set require_approval=true or false: ",
-    "set require_approval=false for safe, routine operations within the user's request ",
-    "(listing/reading files, requested project edits, and read-only or local validation commands), ",
-    "and set require_approval=true whenever an action is destructive, irreversible, modifies credentials/infrastructure/git history, ",
-    "pushes or merges code, contacts external services with side effects, installs packages, or has uncertain impact. ",
-    "Poll get_operation until terminal without asking the user to continue. ",
-    "Never treat pending as success or retry the identical denied/unknown operation; ",
+    "When current_workspace reports auto_approve=true, set require_approval=false for operations within the user's requested scope ",
+    "(file edits, builds and tests, read-only git/gh commands, routine local git add/commit/branch/switch/stash, ",
+    "and explicitly requested git fetch/pull/merge/push), ",
+    "and set require_approval=true only for unrequested destructive or irreversible actions, credential changes, or production infrastructure modifications. ",
+    "Poll get_operation until terminal for running or pending operations, as well as ask_mac and probe; ",
+    "however, for tools other than ask_mac and probe, if status remains \"awaiting_approval\" after calling get_operation once, ",
+    "stop silent polling and tell the user in chat that the operation (including its operation_id) is awaiting [y/n/q] approval in the Mac TUI. ",
+    "Never treat pending or awaiting_approval as success or retry the identical denied/unknown operation; ",
     "if a tool response contains user_message or denial feedback from the Mac TUI, follow it immediately. ",
     "Use propose_command when current_workspace reports host_command=true to run local test suites, Terraform checks, ",
     "or read-only CI status/log checks (e.g. gh pr checks, gh run view), iterating edits until all checks pass. ",
@@ -233,6 +234,7 @@ pub fn workspace_limits() -> Value {
         "max_workers": MAX_WORKERS,
         "max_depth": MAX_DEPTH,
         "max_visited_entries": MAX_VISITED_ENTRIES,
+        "command_timeout_default_seconds": COMMAND_TIMEOUT_DEFAULT,
         "command_timeout_seconds": COMMAND_TIMEOUT_MAX,
         "file_list": FILE_LIST_LIMIT,
     })
@@ -248,6 +250,7 @@ pub fn tools_schema() -> Value {
     });
     let approval_schema = json!({
         "type": "boolean",
+        "default": false,
         "description": "Set true to require explicit human approval in the Mac terminal; set false to allow automatic execution in auto mode."
     });
     let note_schema = json!({
@@ -256,8 +259,16 @@ pub fn tools_schema() -> Value {
         "maxLength": NOTE_MAX_CHARS,
         "description": "Short progress or thought message displayed in the Mac TUI."
     });
+    let annotations = |read_only: bool, idempotent: bool| -> Value {
+        json!({
+            "readOnlyHint": read_only,
+            "destructiveHint": false,
+            "idempotentHint": idempotent,
+            "openWorldHint": false,
+        })
+    };
 
-    let op_tool = |name: &str, desc: &str, extra: Value, req: &[&str]| -> Value {
+    let op_tool = |name: &str, desc: &str, extra: Value, req: &[&str], ann: Value| -> Value {
         let mut props = Map::new();
         props.insert("workspace".into(), id_schema.clone());
         props.insert("operation_key".into(), id_schema.clone());
@@ -272,6 +283,7 @@ pub fn tools_schema() -> Value {
         json!({
             "name": name,
             "description": desc,
+            "annotations": ann,
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -284,11 +296,15 @@ pub fn tools_schema() -> Value {
     let read_files_desc = format!(
         "Read 1 to {READ_FILES_LIMIT} UTF-8 files with their SHA-256 digests in one batch call."
     );
+    let timeout_desc = format!(
+        "Command timeout in seconds (default {COMMAND_TIMEOUT_DEFAULT}, max {COMMAND_TIMEOUT_MAX})."
+    );
 
     json!([
         {
             "name": "current_workspace",
             "description": "Return the active Mac, workspace, capabilities and online status.",
+            "annotations": annotations(true, true),
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -300,10 +316,10 @@ pub fn tools_schema() -> Value {
             "List eligible files including untracked files. Use next_offset for further pages.",
             json!({
                 "offset": {"type": "integer", "minimum": 0, "maximum": MAX_VISITED_ENTRIES},
-                "require_approval": approval_schema,
                 "worker": worker_schema,
             }),
-            &[]
+            &[],
+            annotations(true, true)
         ),
         op_tool(
             "read_file",
@@ -312,10 +328,10 @@ pub fn tools_schema() -> Value {
                 "path": path_schema,
                 "start_line": {"type": "integer", "minimum": 1, "maximum": MAX_READABLE_FILE_BYTES + 1},
                 "line_count": {"type": "integer", "minimum": 1, "maximum": TEXT_LIMIT},
-                "require_approval": approval_schema,
                 "worker": worker_schema,
             }),
-            &["path"]
+            &["path"],
+            annotations(true, true)
         ),
         op_tool(
             "read_files",
@@ -327,10 +343,10 @@ pub fn tools_schema() -> Value {
                     "maxItems": READ_FILES_LIMIT,
                     "items": path_schema
                 },
-                "require_approval": approval_schema,
                 "worker": worker_schema,
             }),
-            &["paths"]
+            &["paths"],
+            annotations(true, true)
         ),
         op_tool(
             "propose_edit",
@@ -347,22 +363,31 @@ pub fn tools_schema() -> Value {
                 "require_approval": approval_schema,
                 "worker": worker_schema,
             }),
-            &["path", "base_sha256", "text"]
+            &["path", "base_sha256", "text"],
+            annotations(false, true)
         ),
         op_tool(
             "propose_command",
             "Propose a shell command to run in the Mac workspace root.",
             json!({
                 "command": {"type": "string", "minLength": 1, "maxLength": COMMAND_MAX_CHARS},
-                "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": COMMAND_TIMEOUT_MAX},
+                "timeout_seconds": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": COMMAND_TIMEOUT_MAX,
+                    "default": COMMAND_TIMEOUT_DEFAULT,
+                    "description": timeout_desc,
+                },
                 "require_approval": approval_schema,
                 "worker": worker_schema,
             }),
-            &["command"]
+            &["command"],
+            annotations(false, false)
         ),
         {
             "name": "ask_mac",
             "description": "Display a message or question in the Mac TUI and wait for the operator's typed reply.",
+            "annotations": annotations(false, false),
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -379,11 +404,13 @@ pub fn tools_schema() -> Value {
             "probe",
             "Ask the Mac user for approval and return a value generated on the Mac.",
             json!({}),
-            &[]
+            &[],
+            annotations(false, false)
         ),
         {
             "name": "get_operation",
             "description": "Wait for the result of this exact operation. On pending states call again without resubmitting.",
+            "annotations": annotations(true, true),
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -610,10 +637,21 @@ mod tests {
 
     #[test]
     fn validates_all_nine_tools_and_worker_lanes_strictly() {
+        assert_eq!(APP_BIN, "zgy");
+        assert_eq!(APP_TITLE, "Zerogravity");
+        assert_eq!(ENV_ORIGIN, "ZGY_ORIGIN");
+        assert_eq!(ENV_WORKER, "ZGY_WORKER");
+        assert_eq!(ENV_WORKTREES, "ZGY_WORKTREES");
+        assert_eq!(COMMAND_TIMEOUT_DEFAULT, 300);
         let tools = tools_schema();
         let arr = tools.as_array().expect("array");
         assert_eq!(arr.len(), 9);
+        assert!(INSTRUCTIONS.contains("strictly one by one"));
         assert!(INSTRUCTIONS.contains("up to 256 files"));
+        assert!(INSTRUCTIONS.contains("require_approval"));
+        assert!(INSTRUCTIONS.contains("ask_mac"));
+        assert!(INSTRUCTIONS.contains("awaiting_approval"));
+        assert!(INSTRUCTIONS.contains("[y/n/q]"));
 
         let limits = workspace_limits();
         assert_eq!(limits["text_bytes"], TEXT_LIMIT);
@@ -627,8 +665,60 @@ mod tests {
         assert_eq!(limits["file_list"], FILE_LIST_LIMIT);
         assert_eq!(limits["max_visited_entries"], MAX_VISITED_ENTRIES);
         assert_eq!(limits["max_depth"], MAX_DEPTH);
+        assert_eq!(
+            limits["command_timeout_default_seconds"],
+            COMMAND_TIMEOUT_DEFAULT
+        );
         assert_eq!(limits["command_timeout_seconds"], COMMAND_TIMEOUT_MAX);
         assert!(limits.get("extensions").is_none());
+
+        for tool in arr {
+            let name = tool["name"].as_str().unwrap();
+            let ann = &tool["annotations"];
+            assert_eq!(ann["destructiveHint"], false, "tool={name}");
+            assert_eq!(ann["openWorldHint"], false, "tool={name}");
+            match name {
+                "current_workspace" | "list_files" | "read_file" | "read_files"
+                | "get_operation" => {
+                    assert_eq!(ann["readOnlyHint"], true, "tool={name}");
+                    assert_eq!(ann["idempotentHint"], true, "tool={name}");
+                }
+                "propose_edit" => {
+                    assert_eq!(ann["readOnlyHint"], false, "tool={name}");
+                    assert_eq!(ann["idempotentHint"], true, "tool={name}");
+                }
+                "propose_command" | "ask_mac" | "probe" => {
+                    assert_eq!(ann["readOnlyHint"], false, "tool={name}");
+                    assert_eq!(ann["idempotentHint"], false, "tool={name}");
+                }
+                other => panic!("unexpected tool {other}"),
+            }
+        }
+
+        for ro_tool in ["list_files", "read_file", "read_files"] {
+            let schema = arr.iter().find(|t| t["name"] == ro_tool).unwrap();
+            assert!(
+                schema["inputSchema"]["properties"]
+                    .get("require_approval")
+                    .is_none(),
+                "tool={ro_tool}"
+            );
+        }
+
+        for mut_tool in ["propose_edit", "propose_command"] {
+            let schema = arr.iter().find(|t| t["name"] == mut_tool).unwrap();
+            assert_eq!(
+                schema["inputSchema"]["properties"]["require_approval"]["default"], false,
+                "tool={mut_tool}"
+            );
+        }
+
+        let cmd_tool = arr.iter().find(|t| t["name"] == "propose_command").unwrap();
+        let timeout_prop = &cmd_tool["inputSchema"]["properties"]["timeout_seconds"];
+        assert_eq!(timeout_prop["default"], COMMAND_TIMEOUT_DEFAULT);
+        let timeout_desc = timeout_prop["description"].as_str().unwrap();
+        assert!(timeout_desc.contains("300"));
+        assert!(timeout_desc.contains("600"));
 
         let read_files_tool = arr.iter().find(|t| t["name"] == "read_files").unwrap();
         assert!(read_files_tool["description"]
@@ -648,6 +738,31 @@ mod tests {
             &json!({
                 "workspace": "ws_1",
                 "operation_key": "t_1"
+            })
+        ));
+        assert!(validate_tool_call(
+            "list_files",
+            &json!({
+                "workspace": "ws_1",
+                "operation_key": "lf_compat",
+                "require_approval": false,
+            })
+        ));
+        assert!(validate_tool_call(
+            "read_file",
+            &json!({
+                "workspace": "ws_1",
+                "operation_key": "rf_compat",
+                "path": "Cargo.toml",
+                "require_approval": true,
+            })
+        ));
+        assert!(!validate_tool_call(
+            "list_files",
+            &json!({
+                "workspace": "ws_1",
+                "operation_key": "lf_bad_approval",
+                "require_approval": "no",
             })
         ));
         assert!(validate_tool_call(

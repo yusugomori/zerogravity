@@ -8,8 +8,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tower::ServiceExt;
 use url::Url;
-use zgy_protocol::{digest_str, Problem, APP_BIN, APP_TITLE, MCP_CLIENT_ID};
-use zgy_relay::app::{create_router, is_valid_email, AppState, RelayConfig};
+use zgy_protocol::{
+    digest_str, Problem, APP_BIN, APP_TITLE, COMMAND_TIMEOUT_DEFAULT, MCP_CLIENT_ID,
+};
+use zgy_relay::app::{
+    create_router, is_valid_email, AppState, RelayConfig, MCP_POLL_SAFETY_MARGIN,
+};
 use zgy_relay::auth::{
     bind_owner, encode_session, pkce_s256, OidcClaims, OidcProvider, SessionData,
 };
@@ -322,6 +326,7 @@ impl TestHarness {
             .await;
         assert_eq!(tok_res.status, StatusCode::OK);
         let j = tok_res.json();
+        assert_eq!(j["expires_in"], 3600);
         (
             j["access_token"].as_str().unwrap().to_owned(),
             j["refresh_token"].as_str().unwrap().to_owned(),
@@ -456,11 +461,13 @@ async fn protocol_and_separate_credentials() {
     assert_eq!(init["protocolVersion"], "2025-11-25");
     assert_eq!(init["serverInfo"]["name"], APP_BIN);
     assert_eq!(init["serverInfo"]["title"], APP_TITLE);
+    assert_eq!(init["serverInfo"]["version"], env!("CARGO_PKG_VERSION"));
     let instr = init["instructions"].as_str().unwrap();
     assert!(instr.contains("strictly one by one"));
     assert!(instr.contains("up to 256 files"));
     assert!(instr.contains("require_approval"));
     assert!(instr.contains("ask_mac"));
+    assert!(instr.contains("awaiting_approval"));
 
     let tools = h.rpc("tools/list", json!({}), None).await.json()["result"]["tools"]
         .as_array()
@@ -470,6 +477,28 @@ async fn protocol_and_separate_credentials() {
     let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
     assert!(names.contains(&"propose_command"));
     assert!(names.contains(&"ask_mac"));
+
+    for t in &tools {
+        let name = t["name"].as_str().unwrap();
+        let ann = &t["annotations"];
+        assert_eq!(ann["destructiveHint"], false, "tool={name}");
+        assert_eq!(ann["openWorldHint"], false, "tool={name}");
+        match name {
+            "current_workspace" | "list_files" | "read_file" | "read_files" | "get_operation" => {
+                assert_eq!(ann["readOnlyHint"], true, "tool={name}");
+                assert_eq!(ann["idempotentHint"], true, "tool={name}");
+            }
+            "propose_edit" => {
+                assert_eq!(ann["readOnlyHint"], false, "tool={name}");
+                assert_eq!(ann["idempotentHint"], true, "tool={name}");
+            }
+            "propose_command" | "ask_mac" | "probe" => {
+                assert_eq!(ann["readOnlyHint"], false, "tool={name}");
+                assert_eq!(ann["idempotentHint"], false, "tool={name}");
+            }
+            other => panic!("unexpected tool {other}"),
+        }
+    }
 
     let offline_ws = h.call_tool("current_workspace", json!({})).await;
     assert_eq!(offline_ws["online"], false);
@@ -642,6 +671,7 @@ async fn first_consent_registers_callback_and_finishes_original_request() {
         )
         .await;
     assert_eq!(tok_res.status, StatusCode::OK);
+    assert_eq!(tok_res.json()["expires_in"], 3600);
 
     assert_eq!(
         h.post_form(
@@ -923,7 +953,9 @@ async fn owner_pinning_and_revoke() {
         )
         .await;
     assert_eq!(refr_ok.status, StatusCode::OK);
-    assert_eq!(refr_ok.json()["refresh_token"], h.refresh);
+    let refr_json = refr_ok.json();
+    assert_eq!(refr_json["refresh_token"], h.refresh);
+    assert_eq!(refr_json["expires_in"], 3600);
 
     let refr_bad = h
         .post_form(
@@ -1033,6 +1065,14 @@ async fn retries_devices_denial_and_timeout() {
         "running"
     );
     h.advance_secs(540);
+    assert_eq!(
+        h.call_tool(
+            "get_operation",
+            json!({"workspace": "work", "operation_id": job["operation_id"]}),
+        )
+        .await["status"],
+        "unknown"
+    );
     let refreshed = h
         .post_form(
             "/token",
@@ -1047,6 +1087,7 @@ async fn retries_devices_denial_and_timeout() {
         )
         .await
         .json();
+    assert_eq!(refreshed["expires_in"], 3600);
     h.access = refreshed["access_token"].as_str().unwrap().to_owned();
     assert_eq!(
         h.call_tool(
@@ -1073,6 +1114,10 @@ async fn retries_devices_denial_and_timeout() {
     let ws_info = h.call_tool("current_workspace", json!({})).await;
     assert_eq!(ws_info["online"], true);
     assert_eq!(ws_info["limits"]["read_files_limit"], 256);
+    assert_eq!(
+        ws_info["limits"]["command_timeout_default_seconds"],
+        COMMAND_TIMEOUT_DEFAULT
+    );
     assert!(ws_info["limits"].get("extensions").is_none());
 
     let next_job = h
@@ -1112,14 +1157,16 @@ async fn probe_wait_and_lease_expiry() {
         .clone();
 
     h.advance_secs(30);
-    assert_eq!(
-        h.call_tool(
+    let waiting = h
+        .call_tool(
             "get_operation",
             json!({"workspace": "work", "operation_id": op["operation_id"]}),
         )
-        .await["status"],
-        "awaiting_approval"
-    );
+        .await;
+    assert_eq!(waiting["status"], "awaiting_approval");
+    let waiting_msg = waiting["message"].as_str().unwrap();
+    assert!(waiting_msg.contains("operator"));
+    assert!(!waiting_msg.contains("[y/n/q]"));
 
     h.advance_secs(150);
     assert_eq!(
@@ -1141,13 +1188,131 @@ async fn probe_wait_and_lease_expiry() {
         h.device_call("begin", info, None).await.status,
         StatusCode::CONFLICT
     );
-    assert_eq!(
-        h.call_tool(
+    let expired = h
+        .call_tool(
             "get_operation",
             json!({"workspace": "work", "operation_id": op["operation_id"]}),
         )
-        .await["status"],
-        "expired"
+        .await;
+    assert_eq!(expired["status"], "expired");
+    assert!(expired["result"].as_str().unwrap().contains("300"));
+}
+
+#[tokio::test]
+async fn approval_messages_queue_expiry_and_token_ttl() {
+    assert_eq!(MCP_POLL_SAFETY_MARGIN.as_secs(), 2);
+    let h = TestHarness::new("https://client.example/callback").await;
+    h.start_workspace(true, false).await;
+
+    let cmd_op = h
+        .call_tool(
+            "propose_command",
+            json!({
+                "workspace": "work",
+                "operation_key": "cmd-approval-msg",
+                "command": "cargo test",
+                "require_approval": true,
+            }),
+        )
+        .await;
+    let _ = h
+        .device_call("poll", json!({"workspace": "work"}), None)
+        .await;
+    let cmd_waiting = h
+        .call_tool(
+            "get_operation",
+            json!({"workspace": "work", "operation_id": cmd_op["operation_id"]}),
+        )
+        .await;
+    assert_eq!(cmd_waiting["status"], "awaiting_approval");
+    assert!(cmd_waiting["message"].as_str().unwrap().contains("[y/n/q]"));
+
+    h.advance_secs(305);
+    let cmd_expired = h
+        .call_tool(
+            "get_operation",
+            json!({"workspace": "work", "operation_id": cmd_op["operation_id"]}),
+        )
+        .await;
+    assert_eq!(cmd_expired["status"], "expired");
+    assert!(cmd_expired["result"].as_str().unwrap().contains("300"));
+
+    assert_eq!(
+        h.device_call("poll", json!({"workspace": "work"}), None)
+            .await
+            .status,
+        StatusCode::OK
+    );
+
+    let ask_op = h
+        .call_tool(
+            "ask_mac",
+            json!({
+                "workspace": "work",
+                "operation_key": "ask-approval-msg",
+                "message": "承認方針を入力してください",
+            }),
+        )
+        .await;
+    let ask_polled = h
+        .device_call("poll", json!({"workspace": "work"}), None)
+        .await
+        .json()["job"]
+        .clone();
+    let ask_waiting = h
+        .call_tool(
+            "get_operation",
+            json!({"workspace": "work", "operation_id": ask_op["operation_id"]}),
+        )
+        .await;
+    assert_eq!(ask_waiting["status"], "awaiting_approval");
+    let ask_msg = ask_waiting["message"].as_str().unwrap();
+    assert!(ask_msg.contains("operator"));
+    assert!(!ask_msg.contains("[y/n/q]"));
+
+    assert_eq!(
+        h.device_call(
+            "finish",
+            json!({
+                "workspace": "work",
+                "operation_id": ask_op["operation_id"],
+                "lease": ask_polled["lease"],
+                "status": "denied",
+                "result": "cancelled",
+            }),
+            None,
+        )
+        .await
+        .status,
+        StatusCode::OK
+    );
+
+    let queued_op = h
+        .call_tool(
+            "list_files",
+            json!({
+                "workspace": "work",
+                "operation_key": "queued-unpolled",
+            }),
+        )
+        .await;
+    assert_eq!(queued_op["status"], "pending");
+    assert!(queued_op.get("message").is_none());
+
+    h.advance_secs(1805);
+    let queue_expired = h
+        .call_tool(
+            "get_operation",
+            json!({"workspace": "work", "operation_id": queued_op["operation_id"]}),
+        )
+        .await;
+    assert_eq!(queue_expired["status"], "expired");
+    assert!(queue_expired["result"].as_str().unwrap().contains("30m"));
+
+    h.advance_secs(1600);
+    assert_eq!(
+        h.rpc("ping", json!({}), None).await.status,
+        StatusCode::UNAUTHORIZED
     );
 }
 

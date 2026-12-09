@@ -3,8 +3,11 @@ use serde_json::json;
 use std::ffi::CString;
 use std::fs;
 use std::os::fd::OwnedFd;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 use zgy_protocol::{canonical_json, digest_str, is_valid_worker, normalize_worker};
 
 pub struct TargetRoot {
@@ -25,6 +28,84 @@ fn git_binary() -> &'static str {
     } else {
         "git"
     }
+}
+
+fn kill_process_group(pgid: libc::pid_t) {
+    if pgid > 1 {
+        unsafe {
+            let _ = libc::killpg(pgid, libc::SIGKILL);
+        }
+    }
+}
+
+fn run_git_worktree(repo_path: &str, args: &[&str]) -> Result<bool, FsError> {
+    let mut cmd = Command::new(git_binary());
+    cmd.args(["-c", "core.fsmonitor=false", "-C", repo_path])
+        .args(args)
+        .env_clear()
+        .env("PATH", "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin")
+        .env("LC_ALL", "C")
+        .env("TERM", "dumb")
+        .env("NO_COLOR", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_EDITOR", "false")
+        .env("GIT_SEQUENCE_EDITOR", "false")
+        .env("EDITOR", "false")
+        .env("VISUAL", "false")
+        .env("GIT_PAGER", "cat")
+        .env("PAGER", "cat")
+        .env("GCM_INTERACTIVE", "never")
+        .env("SSH_ASKPASS", "/usr/bin/false")
+        .env("SSH_ASKPASS_REQUIRE", "never")
+        .env("GIT_SSH_COMMAND", "ssh -oBatchMode=yes")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+
+    let mut child = cmd.spawn().map_err(FsError::Os)?;
+    let pgid = child.id() as libc::pid_t;
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                kill_process_group(pgid);
+                break Ok(status.success());
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    kill_process_group(pgid);
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break Ok(false);
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            Err(e) => {
+                kill_process_group(pgid);
+                let _ = child.kill();
+                let _ = child.wait();
+                break Err(FsError::Os(e));
+            }
+        }
+    }
+}
+
+fn reset_stale_worktree(main_path: &str, wt_path: &Path) {
+    let wt_str = wt_path.to_string_lossy().into_owned();
+    let _ = run_git_worktree(main_path, &["worktree", "unlock", &wt_str]);
+    let _ = run_git_worktree(main_path, &["worktree", "remove", "--force", &wt_str]);
+    if wt_path.exists() {
+        let _ = fs::remove_dir_all(wt_path);
+    }
+    let _ = run_git_worktree(main_path, &["worktree", "prune", "--expire", "now"]);
 }
 
 fn ensure_private_dir(path: &Path, mode: libc::mode_t) -> Result<(), FsError> {
@@ -83,33 +164,21 @@ pub fn resolve_target_root(
     ensure_private_dir(&worktrees_dir, 0o700)?;
 
     let wt_path = worktrees_dir.join(worker);
-    if !wt_path.exists() {
-        let git = git_binary();
-        let _ = Command::new(git)
-            .args(["-C", &main_path, "worktree", "prune", "--expire", "now"])
-            .env_clear()
-            .env("PATH", "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin")
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .env("LC_ALL", "C")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-
+    if !wt_path.join(".git").exists() {
+        reset_stale_worktree(&main_path, &wt_path);
         let wt_str = wt_path.to_string_lossy().into_owned();
-        let out = Command::new(git)
-            .args([
-                "-C", &main_path, "worktree", "add", "--detach", &wt_str, "HEAD",
-            ])
-            .env_clear()
-            .env("PATH", "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin")
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .env("LC_ALL", "C")
-            .stdin(Stdio::null())
-            .output()
-            .map_err(FsError::Os)?;
-
-        if !out.status.success() {
+        let added = match run_git_worktree(
+            &main_path,
+            &["worktree", "add", "--detach", &wt_str, "HEAD"],
+        ) {
+            Ok(ok) => ok,
+            Err(err) => {
+                reset_stale_worktree(&main_path, &wt_path);
+                return Err(err);
+            }
+        };
+        if !added {
+            reset_stale_worktree(&main_path, &wt_path);
             return Err(FsError::Validation(
                 "Failed to create worker git worktree (a committed HEAD is required).".into(),
             ));
@@ -142,7 +211,6 @@ pub fn cleanup_worktrees(app: &Path, main_path: Option<&str>) {
     if !wt_parent.is_dir() {
         return;
     }
-    let git = git_binary();
     let has_git = main_path.is_some_and(|mp| Path::new(mp).join(".git").exists());
 
     if let Ok(ws_entries) = fs::read_dir(&wt_parent) {
@@ -166,24 +234,9 @@ pub fn cleanup_worktrees(app: &Path, main_path: Option<&str>) {
                     if has_git {
                         if let Some(mp) = main_path {
                             let w_str = w_dir.to_string_lossy().into_owned();
-                            let _ = Command::new(git)
-                                .args(["-C", mp, "worktree", "unlock", &w_str])
-                                .env_clear()
-                                .env("PATH", "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin")
-                                .env("GIT_TERMINAL_PROMPT", "0")
-                                .stdin(Stdio::null())
-                                .stdout(Stdio::null())
-                                .stderr(Stdio::null())
-                                .status();
-                            let _ = Command::new(git)
-                                .args(["-C", mp, "worktree", "remove", "--force", &w_str])
-                                .env_clear()
-                                .env("PATH", "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin")
-                                .env("GIT_TERMINAL_PROMPT", "0")
-                                .stdin(Stdio::null())
-                                .stdout(Stdio::null())
-                                .stderr(Stdio::null())
-                                .status();
+                            let _ = run_git_worktree(mp, &["worktree", "unlock", &w_str]);
+                            let _ =
+                                run_git_worktree(mp, &["worktree", "remove", "--force", &w_str]);
                         }
                     }
                     if w_dir.exists() {
@@ -197,15 +250,7 @@ pub fn cleanup_worktrees(app: &Path, main_path: Option<&str>) {
 
     if has_git {
         if let Some(mp) = main_path {
-            let _ = Command::new(git)
-                .args(["-C", mp, "worktree", "prune", "--expire", "now"])
-                .env_clear()
-                .env("PATH", "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin")
-                .env("GIT_TERMINAL_PROMPT", "0")
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
+            let _ = run_git_worktree(mp, &["worktree", "prune", "--expire", "now"]);
         }
     }
 }
