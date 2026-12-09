@@ -461,6 +461,7 @@ async fn protocol_and_separate_credentials() {
     assert_eq!(init["protocolVersion"], "2025-11-25");
     assert_eq!(init["serverInfo"]["name"], APP_BIN);
     assert_eq!(init["serverInfo"]["title"], APP_TITLE);
+    assert_eq!(init["serverInfo"]["version"], env!("CARGO_PKG_VERSION"));
     let instr = init["instructions"].as_str().unwrap();
     assert!(instr.contains("strictly one by one"));
     assert!(instr.contains("up to 256 files"));

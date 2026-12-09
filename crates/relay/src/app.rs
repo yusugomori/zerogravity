@@ -732,7 +732,7 @@ async fn mcp_route(
                         "serverInfo": {
                             "name": APP_BIN,
                             "title": APP_TITLE,
-                            "version": "2.0"
+                            "version": env!("CARGO_PKG_VERSION")
                         },
                         "instructions": INSTRUCTIONS,
                     }

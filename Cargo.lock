@@ -2002,7 +2002,7 @@ dependencies = [
 
 [[package]]
 name = "zgy"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "crossterm",
  "libc",
@@ -2019,7 +2019,7 @@ dependencies = [
 
 [[package]]
 name = "zgy-protocol"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "base64 0.22.1",
  "getrandom 0.2.17",
@@ -2031,7 +2031,7 @@ dependencies = [
 
 [[package]]
 name = "zgy-relay"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "axum",
  "base64 0.22.1",

@@ -21,7 +21,7 @@ The macOS client opens zero inbound ports, listeners, or network tunnels, commun
 
 ## 2. MCP Tool Contract
 
-The Cloud Run Relay implements MCP protocol version `2025-11-25` (`serverInfo`: `name = "zgy"`, `title = "Zerogravity"`, `version = "2.0"`) over Streamable HTTP (`/mcp`) with explicit tool `annotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`). Within a single agent or `worker` lane, tool calls must be issued strictly one by one (never in parallel), polling `get_operation` until `running` or `queued` operations reach a terminal status (`succeeded`, `failed`, `denied`, `expired`, or `unknown`); for `ask_mac` and `probe`, polling continues through `awaiting_approval` until terminal, whereas other tools notify the user in chat with `operation_id` if `awaiting_approval` persists after one `get_operation` check.
+The Cloud Run Relay implements MCP protocol version `2025-11-25` (`serverInfo`: `name = "zgy"`, `title = "Zerogravity"`, `version = "0.3.0"`) over Streamable HTTP (`/mcp`) with explicit tool `annotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`). Within a single agent or `worker` lane, tool calls must be issued strictly one by one (never in parallel), polling `get_operation` until `running` or `queued` operations reach a terminal status (`succeeded`, `failed`, `denied`, `expired`, or `unknown`); for `ask_mac` and `probe`, polling continues through `awaiting_approval` until terminal, whereas other tools notify the user in chat with `operation_id` if `awaiting_approval` persists after one `get_operation` check.
 
 | Tool | Session Mode | Purpose |
 |---|---|---|
